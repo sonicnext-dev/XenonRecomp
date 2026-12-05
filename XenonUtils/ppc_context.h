@@ -712,6 +712,18 @@ inline simde__m128i simde_mm_vctuxs(simde__m128 src1)
     return simde_mm_or_si128(dest, xmm0);
 }
 
+inline simde__m128 simde_mm_vmaxfp(simde__m128 a, simde__m128 b)
+{
+    simde__m128 result = simde_mm_blendv_ps(simde_mm_max_ps(a, b), a, simde_mm_cmpunord_ps(a, a));
+    return simde_mm_or_ps(result, simde_mm_and_ps(simde_mm_cmpunord_ps(result, result), simde_mm_castsi128_ps(simde_mm_set1_epi32(0x00400000))));
+}
+
+inline simde__m128 simde_mm_vminfp(simde__m128 a, simde__m128 b)
+{
+    simde__m128 result = simde_mm_blendv_ps(simde_mm_min_ps(a, b), a, simde_mm_cmpunord_ps(a, a));
+    return simde_mm_or_ps(result, simde_mm_and_ps(simde_mm_cmpunord_ps(result, result), simde_mm_castsi128_ps(simde_mm_set1_epi32(0x00400000))));
+}
+
 #if defined(__aarch64__) || defined(_M_ARM64)
 inline uint64_t __rdtsc()
 {
