@@ -683,45 +683,239 @@ inline simde__m128i simde_mm_cmpgt_epu16(simde__m128i a, simde__m128i b)
     return simde_mm_cmpgt_epi16(simde_mm_xor_si128(a, c), simde_mm_xor_si128(b, c));
 }
 
-inline simde__m128i simde_mm_vctsxs(simde__m128 src1)
-{
-    simde__m128 xmm2 = simde_mm_cmpunord_ps(src1, src1);
-    simde__m128i xmm0 = simde_mm_cvttps_epi32(src1);
-    simde__m128i xmm1 = simde_mm_cmpeq_epi32(xmm0, simde_mm_set1_epi32(INT_MIN));
-    xmm1 = simde_mm_andnot_si128(simde_mm_castps_si128(src1), xmm1);
-    simde__m128 dest = simde_mm_blendv_ps(simde_mm_castsi128_ps(xmm0), simde_mm_castsi128_ps(simde_mm_set1_epi32(INT_MAX)), simde_mm_castsi128_ps(xmm1));
-    return simde_mm_andnot_si128(simde_mm_castps_si128(xmm2), simde_mm_castps_si128(dest));
-}
-
 inline simde__m128i simde_mm_vsr(simde__m128i a, simde__m128i b)
 {
-    b = simde_mm_srli_epi64(simde_mm_slli_epi64(b, 61), 61);
-    return simde_mm_castps_si128(simde_mm_insert_ps(simde_mm_castsi128_ps(simde_mm_srl_epi64(a, b)), simde_mm_castsi128_ps(simde_mm_srl_epi64(simde_mm_srli_si128(a, 4), b)), 0x10));
+    // Shift is the first three bits (0-7), ignore the top 61 bits
+    const simde__m128i shift = simde_mm_srli_epi64(simde_mm_slli_epi64(b, 61), 61);
+
+    const simde__m128i result = simde_mm_srl_epi64(a, shift);
+    // x86_64 can only bit-shift 64-bit XMM components independently, which means the bits
+    // from the bottom of component 1 won't correctly shift into the top of component 0.
+    // We can correctly byte-shift, though, so move the bytes down by half a component and
+    // repeat to get the correct upper half of component 0.
+    const simde__m128i c0UpperResult = simde_mm_srl_epi64(simde_mm_srli_si128(a, 4), shift);
+
+    // Replace the upper half of component 0 with the correct version to get the final result
+    return simde_mm_castps_si128(simde_mm_insert_ps(simde_mm_castsi128_ps(result), simde_mm_castsi128_ps(c0UpperResult), 0x10));
 }
 
-inline simde__m128i simde_mm_vctuxs(simde__m128 src1)
+inline simde__m128i simde_mm_vctsxs(simde__m128 src)
 {
-    simde__m128 xmm0 = simde_mm_max_ps(src1, simde_mm_set1_epi32(0));
-    simde__m128 xmm1 = simde_mm_cmpge_ps(xmm0, simde_mm_set1_ps((float)0x80000000));
-    simde__m128 xmm2 = simde_mm_sub_ps(xmm0, simde_mm_set1_ps((float)0x80000000));
-    xmm0 = simde_mm_blendv_ps(xmm0, xmm2, xmm1);
-    simde__m128i dest = simde_mm_cvttps_epi32(xmm0);
-    xmm0 = simde_mm_cmpeq_epi32(dest, simde_mm_set1_epi32(INT_MIN));
-    xmm1 = simde_mm_and_si128(xmm1, simde_mm_set1_epi32(INT_MIN));
-    dest = simde_mm_add_epi32(dest, xmm1);
-    return simde_mm_or_si128(dest, xmm0);
+    const simde__m128i signedInt = simde_mm_cvttps_epi32(src);
+
+    // x86_64 uses 0x80000000 for overflows in either direction, so we need to special-case positive overflow to 0x7FFFFFFF
+    // (~src & overflow) will set the sign bit for positive inputs that overflowed, and the blend will choose based on the sign bit
+    const simde__m128i overflow = simde_mm_cmpeq_epi32(signedInt, simde_mm_set1_epi32(0x80000000));
+    const simde__m128i posOverflow = simde_mm_andnot_si128(simde_mm_castps_si128(src), overflow);
+    const simde__m128i dest = simde_x_mm_blendv_epi32(signedInt, simde_mm_set1_epi32(0x7FFFFFFF), posOverflow);
+
+    // Change result to 0 if the input was NaN
+    const simde__m128i nan = simde_mm_castps_si128(simde_mm_cmpunord_ps(src, src));
+    return simde_mm_andnot_si128(nan, dest);
+}
+
+inline simde__m128i simde_mm_vctuxs(simde__m128 src)
+{
+    // Clamp to positive values. Note this will also change NaN to 0, which is desired
+    const simde__m128 clamped = simde_mm_max_ps(src, simde_mm_set1_ps(0));
+
+    // Before AVX512, we only have float -> signed int conversion
+    // Set up bias to correct for unsigned values which would overflow signed int range
+    const simde__m128 signBias = simde_mm_set1_ps(static_cast<float>(0x80000000));
+    const simde__m128i signBit = simde_mm_set1_epi32(0x80000000);
+    const simde__m128 signedOverflow = simde_mm_cmpge_ps(clamped, signBias);
+    const simde__m128 inBias = simde_mm_and_ps(signedOverflow, signBias);
+    const simde__m128i outBias = simde_mm_and_si128(simde_mm_castps_si128(signedOverflow), signBit);
+
+    // Apply bias, convert, and reverse bias
+    const simde__m128 biased = simde_mm_sub_ps(clamped, inBias);
+    const simde__m128i signedInt = simde_mm_cvttps_epi32(biased);
+    const simde__m128i unbiased = simde_mm_add_epi32(signedInt, outBias);
+
+    // Saturate to 0xFFFFFFFF if unsigned overflow
+    return simde_mm_or_si128(unbiased, simde_mm_cmpeq_epi32(signedInt, signBit));
+}
+
+inline simde__m128 simde_mm_vnan2(simde__m128 result, simde__m128 a, simde__m128 b)
+{
+    result = simde_mm_blendv_ps(result, a, simde_mm_cmpunord_ps(a, a));
+    return simde_mm_or_ps(result, simde_mm_and_ps(simde_mm_cmpunord_ps(result, result), simde_mm_castsi128_ps(simde_mm_set1_epi32(0x00400000))));
 }
 
 inline simde__m128 simde_mm_vmaxfp(simde__m128 a, simde__m128 b)
 {
-    simde__m128 result = simde_mm_blendv_ps(simde_mm_max_ps(a, b), a, simde_mm_cmpunord_ps(a, a));
-    return simde_mm_or_ps(result, simde_mm_and_ps(simde_mm_cmpunord_ps(result, result), simde_mm_castsi128_ps(simde_mm_set1_epi32(0x00400000))));
+    return simde_mm_vnan2(simde_mm_max_ps(a, b), a, b);
 }
 
 inline simde__m128 simde_mm_vminfp(simde__m128 a, simde__m128 b)
 {
-    simde__m128 result = simde_mm_blendv_ps(simde_mm_min_ps(a, b), a, simde_mm_cmpunord_ps(a, a));
-    return simde_mm_or_ps(result, simde_mm_and_ps(simde_mm_cmpunord_ps(result, result), simde_mm_castsi128_ps(simde_mm_set1_epi32(0x00400000))));
+    return simde_mm_vnan2(simde_mm_min_ps(a, b), a, b);
+}
+
+template <bool Subtract>
+inline simde__m128 simde_mm_vmaddsubfp(simde__m128 a, simde__m128 b, simde__m128 c)
+{
+    // Improve precision of intermediates by performing in double-precision and then rounding to single
+    const simde__m256d aPd = simde_mm256_cvtps_pd(a);
+    const simde__m256d bPd = simde_mm256_cvtps_pd(b);
+    const simde__m256d cPd = simde_mm256_cvtps_pd(c);
+
+    const simde__m256d mulPd = simde_mm256_mul_pd(aPd, bPd);
+    // Note that this still has potential for 1 ULP error depending on how the double-precision result is rounded
+    const simde__m256d resPd = Subtract ? simde_mm256_sub_pd(mulPd, cPd) : simde_mm256_add_pd(mulPd, cPd);
+
+    return simde_mm256_cvtpd_ps(resPd);
+}
+
+inline simde__m128 simde_mm_vmaddfp(simde__m128 a, simde__m128 b, simde__m128 c)
+{
+    return simde_mm_vmaddsubfp<false>(a, b, c);
+}
+
+inline simde__m128 simde_mm_vnmsubfp(simde__m128 a, simde__m128 b, simde__m128 c)
+{
+    return simde_mm_xor_ps(simde_mm_vmaddsubfp<true>(a, b, c), simde_mm_castsi128_ps(simde_mm_set1_epi32(static_cast<int>(0x80000000))));
+}
+
+inline uint32_t PPCVmxDotProductPack(int64_t acc, uint32_t ref, int32_t top)
+{
+    uint32_t sign = ref;
+    uint64_t mag = uint64_t(acc);
+    if (acc < 0)
+    {
+        sign ^= 1;
+        mag = uint64_t(-acc - 1);
+    }
+
+    if (mag == 0)
+        return 0;
+
+    const int32_t sh = (64 - __builtin_clzll(mag)) - 24;
+    const uint64_t q = sh > 0 ? mag >> sh : mag << -sh;
+    const int32_t exp = top + sh - 132;
+    if (exp > 255)
+        return sign << 31 | 0x7FC00000;
+    if (exp < 0)
+        return sign << 31;
+
+    return sign << 31 | uint32_t(exp) << 23 | (uint32_t(q) & 0x7FFFFF);
+}
+
+inline uint32_t PPCVmxDotProduct(const uint32_t* a, const uint32_t* b, uint32_t lanes)
+{
+    for (uint32_t i = 0; i < lanes; ++i)
+    {
+        if ((a[i] & 0x7FFFFFFF) > 0x7F800000 || (b[i] & 0x7FFFFFFF) > 0x7F800000)
+            return 0x7FC00000;
+    }
+
+    uint32_t sign[4]{};
+    int32_t exp[4]{};
+    uint64_t mant[4]{};
+    uint32_t infSigns = 0;
+    uint32_t negatives = 0;
+    bool anyNonZero = false;
+
+    for (uint32_t i = 0; i < lanes; ++i)
+    {
+        const uint32_t ea = (a[i] >> 23) & 0xFF;
+        const uint32_t eb = (b[i] >> 23) & 0xFF;
+        const uint64_t ma = ea != 0 ? (a[i] & 0x7FFFFF) | 0x800000 : 0;
+        const uint64_t mb = eb != 0 ? (b[i] & 0x7FFFFF) | 0x800000 : 0;
+        sign[i] = ((a[i] ^ b[i]) >> 31) & 1;
+        exp[i] = int32_t(ea + eb);
+        mant[i] = ma * mb;
+        negatives += sign[i];
+        anyNonZero |= mant[i] != 0;
+
+        if ((a[i] & 0x7FFFFFFF) == 0x7F800000 || (b[i] & 0x7FFFFFFF) == 0x7F800000)
+        {
+            // inf * 0
+            if (mant[i] == 0)
+                return 0x7FC00000;
+
+            infSigns |= 1u << sign[i];
+        }
+    }
+
+    if (infSigns != 0)
+        return infSigns == 3 ? 0x7FC00000 : infSigns == 2 ? 0xFF800000 : 0x7F800000;
+    if (!anyNonZero)
+        return negatives == lanes ? 0x80000000 : 0;
+
+    int32_t top = -0x7FFFFFFF;
+    for (uint32_t i = 0; i < lanes; ++i)
+    {
+        if (mant[i] != 0 && exp[i] > top)
+            top = exp[i];
+    }
+
+    const uint32_t ref = 2 * negatives > lanes ? 1 : 0;
+    int64_t acc = 0;
+    for (uint32_t i = 0; i < lanes; ++i)
+    {
+        const int32_t sh = top - exp[i] + 18;
+        const int64_t v = mant[i] != 0 && sh < 64 ? int64_t(mant[i] >> sh) : 0;
+        acc += sign[i] == ref ? v : -v - 1;
+    }
+
+    return PPCVmxDotProductPack(acc, ref, top);
+}
+
+template <uint32_t Terms>
+inline simde__m128 simde_mm_vmsumfp(simde__m128 a, simde__m128 b)
+{
+    const simde__m128i wa = simde_mm_castps_si128(a);
+    const simde__m128i wb = simde_mm_castps_si128(b);
+    const simde__m128i used = simde_mm_set_epi32(-1, -1, -1, Terms == 4 ? -1 : 0);
+    const simde__m128i exponentMask = simde_mm_set1_epi32(0x7F800000);
+    const simde__m128i ea = simde_mm_and_si128(wa, exponentMask);
+    const simde__m128i eb = simde_mm_and_si128(wb, exponentMask);
+    const simde__m128i zero = simde_mm_setzero_si128();
+
+    if (simde_mm_movemask_ps(simde_mm_castsi128_ps(simde_mm_or_si128(simde_mm_cmpeq_epi32(ea, exponentMask), simde_mm_cmpeq_epi32(eb, exponentMask)))) & (Terms == 4 ? 0xF : 0xE))
+    {
+        uint32_t hostA[4];
+        uint32_t hostB[4];
+        simde_mm_storeu_si128(hostA, wa);
+        simde_mm_storeu_si128(hostB, wb);
+
+        const uint32_t guestA[] = { hostA[3], hostA[2], hostA[1], hostA[0] };
+        const uint32_t guestB[] = { hostB[3], hostB[2], hostB[1], hostB[0] };
+        return simde_mm_castsi128_ps(simde_mm_set1_epi32(int32_t(PPCVmxDotProduct(guestA, guestB, Terms))));
+    }
+
+    const simde__m128i live = simde_mm_andnot_si128(simde_mm_or_si128(simde_mm_cmpeq_epi32(ea, zero), simde_mm_cmpeq_epi32(eb, zero)), used);
+    const simde__m128i exponent = simde_mm_and_si128(simde_mm_add_epi32(simde_mm_srli_epi32(ea, 23), simde_mm_srli_epi32(eb, 23)), live);
+    simde__m128i top = simde_mm_max_epi32(exponent, simde_mm_shuffle_epi32(exponent, 0x4E));
+    top = simde_mm_max_epi32(top, simde_mm_shuffle_epi32(top, 0xB1));
+    const int32_t topExponent = simde_mm_cvtsi128_si32(top);
+
+    const simde__m128i sign = simde_mm_and_si128(simde_mm_srai_epi32(simde_mm_xor_si128(wa, wb), 31), used);
+    const uint32_t negatives = __builtin_popcount(simde_mm_movemask_ps(simde_mm_castsi128_ps(sign)));
+    if (topExponent == 0)
+        return simde_mm_castsi128_ps(simde_mm_set1_epi32(negatives == Terms ? int32_t(0x80000000) : 0));
+
+    const uint32_t ref = 2 * negatives > Terms ? 1 : 0;
+    const simde__m128i flip = simde_mm_and_si128(simde_mm_xor_si128(simde_mm_set1_epi32(-int32_t(ref)), sign), used);
+
+    const simde__m128i fraction = simde_mm_set1_epi32(0x7FFFFF);
+    const simde__m128i implicit = simde_mm_set1_epi32(0x800000);
+    const simde__m128i ma = simde_mm_and_si128(simde_mm_or_si128(simde_mm_and_si128(wa, fraction), implicit), live);
+    const simde__m128i mb = simde_mm_or_si128(simde_mm_and_si128(wb, fraction), implicit);
+    const simde__m128i shift = simde_mm_add_epi32(simde_mm_sub_epi32(top, exponent), simde_mm_set1_epi32(18));
+
+    const simde__m128i scale = simde_mm_sub_epi32(simde_mm_set1_epi32(1023), shift);
+    const simde__m128d scaleLow = simde_mm_castsi128_pd(simde_mm_slli_epi64(simde_mm_cvtepu32_epi64(scale), 52));
+    const simde__m128d scaleHigh = simde_mm_castsi128_pd(simde_mm_slli_epi64(simde_mm_cvtepu32_epi64(simde_mm_shuffle_epi32(scale, 0xEE)), 52));
+    const simde__m128d productLow = simde_mm_mul_pd(simde_mm_cvtepi32_pd(ma), simde_mm_cvtepi32_pd(mb));
+    const simde__m128d productHigh = simde_mm_mul_pd(simde_mm_cvtepi32_pd(simde_mm_shuffle_epi32(ma, 0xEE)), simde_mm_cvtepi32_pd(simde_mm_shuffle_epi32(mb, 0xEE)));
+    const simde__m128i aligned = simde_mm_unpacklo_epi64(simde_mm_cvttpd_epi32(simde_mm_mul_pd(productLow, scaleLow)), simde_mm_cvttpd_epi32(simde_mm_mul_pd(productHigh, scaleHigh)));
+    const simde__m128i terms = simde_mm_xor_si128(aligned, flip);
+    const simde__m128i pair = simde_mm_add_epi64(simde_mm_cvtepi32_epi64(terms), simde_mm_cvtepi32_epi64(simde_mm_shuffle_epi32(terms, 0xEE)));
+
+    const int64_t acc = simde_mm_cvtsi128_si64(pair) + simde_mm_extract_epi64(pair, 1);
+    return simde_mm_castsi128_ps(simde_mm_set1_epi32(int32_t(PPCVmxDotProductPack(acc, ref, topExponent))));
 }
 
 #if defined(__aarch64__) || defined(_M_ARM64)
