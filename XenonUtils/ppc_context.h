@@ -918,6 +918,106 @@ inline simde__m128 simde_mm_vmsumfp(simde__m128 a, simde__m128 b)
     return simde_mm_castsi128_ps(simde_mm_set1_epi32(int32_t(PPCVmxDotProductPack(acc, ref, topExponent))));
 }
 
+inline constexpr uint32_t VectorReciprocalSqrtBase[] =
+{
+    0x7FF400, 0x785200, 0x715400, 0x6AE400, 0x64F200, 0x5F6E00, 0x5A4C00, 0x558000,
+    0x510200, 0x4CCA00, 0x48D000, 0x450E00, 0x418200, 0x3E2400, 0x3AF200, 0x37E800,
+    0x34FD00, 0x2F9700, 0x2AA500, 0x261800, 0x21E400, 0x1DFE00, 0x1A5C00, 0x16F800,
+    0x13CA00, 0x10CE00, 0x0DFE00, 0x0B5700, 0x08D400, 0x067300, 0x043100, 0x020B00,
+};
+
+inline constexpr int32_t VectorReciprocalSqrtSlope[] =
+{
+    -1956, -1792, -1648, -1522, -1412, -1316, -1228, -1150, -1082, -1018, -962,
+    -910,  -862,  -818,  -778,  -742,  -1384, -1267, -1165, -1077, -999,  -930,
+    -869,  -814,  -764,  -720,  -680,  -643,  -609,  -579,  -550,  -523,
+};
+
+constexpr uint32_t PPCVmxReciprocalSqrtCell(uint32_t i)
+{
+    return (VectorReciprocalSqrtBase[i] >> 8) << 11 | uint32_t(-VectorReciprocalSqrtSlope[i]);
+}
+
+struct PPCVmxPlane32
+{
+    uint8_t lo[16];
+    uint8_t hi[16];
+};
+
+template <uint32_t (*Cell)(uint32_t), uint32_t Byte>
+inline constexpr PPCVmxPlane32 PPCVmxPlane32Table = []
+{
+    PPCVmxPlane32 plane{};
+    for (uint32_t i = 0; i < 16; ++i)
+    {
+        plane.lo[i] = uint8_t(Cell(i) >> (8 * Byte));
+        plane.hi[i] = uint8_t(Cell(i + 16) >> (8 * Byte));
+    }
+    return plane;
+}();
+
+template <const PPCVmxPlane32& Plane>
+inline simde__m128i PPCVmxFetch32(simde__m128i controlLo, simde__m128i controlHi)
+{
+    const simde__m128i lo = simde_mm_loadu_si128(Plane.lo);
+    const simde__m128i hi = simde_mm_loadu_si128(Plane.hi);
+    return simde_mm_or_si128(simde_mm_shuffle_epi8(lo, controlLo), simde_mm_shuffle_epi8(hi, controlHi));
+}
+
+template <uint32_t (*Cell)(uint32_t), uint32_t Planes>
+inline simde__m128i PPCVmxLookup32(simde__m128i index)
+{
+    const simde__m128i controlLo = simde_mm_or_si128(simde_mm_add_epi32(index, simde_mm_set1_epi32(0x70)), simde_mm_set1_epi32(int32_t(0x80808000)));
+    const simde__m128i controlHi = simde_mm_xor_si128(controlLo, simde_mm_set1_epi32(0x80));
+    const simde__m128i byte0 = PPCVmxFetch32<PPCVmxPlane32Table<Cell, 0>>(controlLo, controlHi);
+    const simde__m128i byte1 = PPCVmxFetch32<PPCVmxPlane32Table<Cell, 1>>(controlLo, controlHi);
+    const simde__m128i byte2 = PPCVmxFetch32<PPCVmxPlane32Table<Cell, 2>>(controlLo, controlHi);
+    simde__m128i cell = simde_mm_or_si128(byte0, simde_mm_slli_epi32(byte1, 8));
+    cell = simde_mm_or_si128(cell, simde_mm_slli_epi32(byte2, 16));
+    if constexpr (Planes > 3)
+    {
+        const simde__m128i byte3 = PPCVmxFetch32<PPCVmxPlane32Table<Cell, 3>>(controlLo, controlHi);
+        cell = simde_mm_or_si128(cell, simde_mm_slli_epi32(byte3, 24));
+    }
+    return cell;
+}
+
+inline bool PPCVmxAnyOutside(simde__m128i value, uint32_t lowest, uint32_t highest)
+{
+    const simde__m128i offset = simde_mm_add_epi32(value, simde_mm_set1_epi32(int32_t(0x80000000 - lowest)));
+    const simde__m128i outside = simde_mm_cmpgt_epi32(offset, simde_mm_set1_epi32(int32_t(0x80000000 + (highest - lowest))));
+    return simde_mm_testz_si128(outside, outside) == 0;
+}
+
+inline simde__m128 simde_mm_vrsqrtefp(simde__m128 v)
+{
+    const simde__m128i a = simde_mm_castps_si128(v);
+    const simde__m128i e = simde_mm_srli_epi32(simde_mm_and_si128(a, simde_mm_set1_epi32(0x7F800000)), 23);
+    const simde__m128i index = simde_mm_and_si128(simde_mm_srli_epi32(simde_mm_xor_si128(a, simde_mm_set1_epi32(1 << 23)), 19), simde_mm_set1_epi32(31));
+    const simde__m128i cell = PPCVmxLookup32<PPCVmxReciprocalSqrtCell, 4>(index);
+    const simde__m128i u = simde_mm_and_si128(simde_mm_srli_epi32(a, 9), simde_mm_set1_epi32(0x3FF));
+    const simde__m128i product = simde_mm_madd_epi16(simde_mm_and_si128(cell, simde_mm_set1_epi32(0x7FF)), u);
+    const simde__m128i tie = simde_mm_and_si128(simde_mm_srli_epi32(product, 2), simde_mm_set1_epi32(1));
+    const simde__m128i quotient = simde_mm_srli_epi32(simde_mm_add_epi32(simde_mm_add_epi32(product, simde_mm_set1_epi32(1)), tie), 2);
+    const simde__m128i mantissa = simde_mm_sub_epi32(simde_mm_and_si128(simde_mm_srli_epi32(cell, 3), simde_mm_set1_epi32(0x7FFF00)), quotient);
+    const simde__m128i half = simde_mm_srai_epi32(simde_mm_sub_epi32(e, simde_mm_set1_epi32(127)), 1);
+    const simde__m128i field = simde_mm_slli_epi32(simde_mm_sub_epi32(simde_mm_set1_epi32(126), half), 23);
+    simde__m128i result = simde_mm_or_si128(field, mantissa);
+    if (!PPCVmxAnyOutside(a, 1u << 23, (255u << 23) - 1))
+        return simde_mm_castsi128_ps(result);
+
+    const simde__m128i sign = simde_mm_and_si128(a, simde_mm_set1_epi32(int32_t(0x80000000)));
+    const simde__m128i negative = simde_mm_srai_epi32(a, 31);
+    const simde__m128i m = simde_mm_and_si128(a, simde_mm_set1_epi32(0x7FFFFF));
+    const simde__m128i qnan = simde_mm_set1_epi32(0x7FC00000);
+    result = simde_mm_blendv_epi8(result, qnan, negative);
+    const simde__m128i maxExponent = simde_mm_cmpeq_epi32(e, simde_mm_set1_epi32(0xFF));
+    const simde__m128i nan = simde_mm_andnot_si128(simde_mm_cmpeq_epi32(m, simde_mm_setzero_si128()), maxExponent);
+    const simde__m128i infinity = simde_mm_and_si128(negative, qnan);
+    result = simde_mm_blendv_epi8(result, simde_mm_blendv_epi8(infinity, simde_mm_or_si128(a, simde_mm_set1_epi32(0x00400000)), nan), maxExponent);
+    return simde_mm_castsi128_ps(simde_mm_blendv_epi8(result, simde_mm_or_si128(sign, simde_mm_set1_epi32(0x7F800000)), simde_mm_cmpeq_epi32(e, simde_mm_setzero_si128())));
+}
+
 #if defined(__aarch64__) || defined(_M_ARM64)
 inline uint64_t __rdtsc()
 {
@@ -928,20 +1028,6 @@ inline uint64_t __rdtsc()
 }
 #elif !defined(__x86_64__) && !defined(_M_X64)
 #   error "Missing implementation for __rdtsc()"
-#endif
-
-#ifndef __debugbreak
-#ifdef _WIN32
-#pragma intrinsic(__debugbreak)
-#define __debugbreak __debugbreak
-#else
-// GCC/Clang/Linux fallback
-#ifdef __x86_64__
-#define __debugbreak() asm volatile("int $0x3")
-#else
-#define __debugbreak() raise(SIGTRAP)
-#endif
-#endif
 #endif
 
 #endif
